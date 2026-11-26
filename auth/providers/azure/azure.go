@@ -32,7 +32,6 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/azure"
 	"github.com/coreos/go-oidc"
-	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
 	"github.com/hashicorp/go-retryablehttp"
 	"github.com/pkg/errors"
@@ -238,7 +237,10 @@ func (s Authenticator) UID() string {
 }
 
 func (s Authenticator) Check(ctx context.Context, token string) (*authv1.UserInfo, error) {
-	requestID := uuid.New().String()
+	requestID := azureutils.GetRequestID(ctx)
+	if requestID == "" || requestID == "unknown" {
+		requestID = uuid.New().String()
+	}
 	ctx = azureutils.WithRequestID(ctx, requestID)
 	ctx = klog.NewContext(ctx, klog.FromContext(ctx).WithValues("requestID", requestID))
 	var err error
@@ -484,21 +486,4 @@ func resolveAzureEnvironment(environment string) (azure.Environment, error) {
 	}
 
 	return resolved, nil
-}
-
-func extractTokenClaims(rawToken string) (string, error) {
-	token, _, err := new(jwt.Parser).ParseUnverified(rawToken, jwt.MapClaims{})
-	if err != nil {
-		return "", err
-	}
-
-	if claims, ok := token.Claims.(jwt.MapClaims); ok {
-		payload, err := json.Marshal(claims)
-		if err != nil {
-			return "", err
-		}
-		return string(payload), nil
-	}
-
-	return "", errors.New("Invalid JWT Token")
 }

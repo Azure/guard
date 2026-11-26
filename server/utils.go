@@ -127,6 +127,10 @@ type stackTracer interface {
 }
 
 func printStackTrace(err error) {
+	var reported interface{ AlreadyLogged() bool }
+	if errors.As(err, &reported) && reported.AlreadyLogged() {
+		return
+	}
 	klog.Errorln(err)
 
 	if c, ok := errors.Cause(err).(stackTracer); ok {

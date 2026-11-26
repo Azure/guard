@@ -18,24 +18,32 @@ package graph
 
 import (
 	"context"
+	"crypto/tls"
 	stdjson "encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/google/uuid"
 	"k8s.io/klog/v2"
 )
 
-const diagnosticBodyLimit = 64 * 1024
+const (
+	diagnosticBodyLimit = 64 * 1024
+	diagnosticCodeLimit = 64
+)
 
 type dependencyError struct {
 	stage                 string
 	dependency            string
 	reason                string
 	responseClass         string
+	transportCause        string
 	correlationID         string
 	upstreamStatus        int
 	aadCode               string
@@ -53,13 +61,13 @@ func (failure *dependencyError) fields() []interface{} {
 		"dependency", failure.dependency,
 		"reason", failure.reason,
 		"responseClass", failure.responseClass,
-		"faultDomain", "unknown",
 		"correlationID", failure.correlationID,
 	}
 	if failure.upstreamStatus != 0 {
 		fields = append(fields, "upstreamStatus", failure.upstreamStatus)
 	}
 	for _, field := range []struct{ name, value string }{
+		{"transportCause", failure.transportCause},
 		{"aadCode", failure.aadCode},
 		{"upstreamCode", failure.upstreamCode},
 		{"upstreamRequestID", failure.upstreamRequestID},
@@ -85,6 +93,8 @@ func (failure *dependencyError) Error() string {
 
 func (failure *dependencyError) Unwrap() error { return failure.cause }
 
+func (failure *dependencyError) AlreadyLogged() bool { return true }
+
 func addDependencyCorrelation(request *http.Request) {
 	correlationID := uuid.New().String()
 	request.Header.Set("client-request-id", correlationID)
@@ -102,6 +112,9 @@ func dependencyFailure(ctx context.Context, stage, dependency string, request *h
 	}
 	if stage == "graph" {
 		failure.reason = "GRAPH_FAILED"
+	}
+	if response == nil {
+		failure.transportCause = classifyTransportCause(cause)
 	}
 	if response != nil {
 		failure.upstreamStatus = response.StatusCode
@@ -128,12 +141,51 @@ func dependencyFailure(ctx context.Context, stage, dependency string, request *h
 	return failure
 }
 
+func classifyTransportCause(cause error) string {
+	if errors.Is(cause, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(cause, context.Canceled) {
+		return "canceled"
+	}
+	var networkError net.Error
+	if errors.As(cause, &networkError) && networkError.Timeout() {
+		return "timeout"
+	}
+	var dnsError *net.DNSError
+	if errors.As(cause, &dnsError) {
+		return "dns"
+	}
+	var certificateError *tls.CertificateVerificationError
+	if errors.As(cause, &certificateError) {
+		return "tls"
+	}
+	if errors.Is(cause, syscall.ECONNREFUSED) {
+		return "refused"
+	}
+	return "other"
+}
+
 func diagnosticID(value string) string {
 	identifier, err := uuid.Parse(value)
 	if err != nil {
 		return ""
 	}
 	return identifier.String()
+}
+
+func diagnosticCode(value string) string {
+	if len(value) == 0 || len(value) > diagnosticCodeLimit {
+		return ""
+	}
+	for _, character := range value {
+		if (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+			(character >= '0' && character <= '9') || character == '_' || character == '-' {
+			continue
+		}
+		return ""
+	}
+	return value
 }
 
 func (failure *dependencyError) readMetadata(body io.Reader) {
@@ -175,15 +227,9 @@ func (failure *dependencyError) readMetadata(body io.Reader) {
 			}
 		}
 	}
-	switch code {
-	case "invalid_grant", "invalid_client", "server_error", "temporarily_unavailable", "interaction_required",
-		"unauthorized_client", "invalid_request", "invalid_scope", "insufficient_claims",
-		"Authorization_RequestDenied", "InvalidAuthenticationToken", "TooManyRequests", "Request_ResourceNotFound",
-		"ServiceUnavailable", "InternalServerError", "accessDenied":
-		failure.upstreamCode = code
-	}
-	if strings.HasPrefix(code, "AADSTS") {
-		if numeric, err := strconv.Atoi(strings.TrimPrefix(code, "AADSTS")); err == nil {
+	failure.upstreamCode = diagnosticCode(code)
+	if strings.HasPrefix(failure.upstreamCode, "AADSTS") {
+		if numeric, err := strconv.Atoi(strings.TrimPrefix(code, "AADSTS")); err == nil && fmt.Sprintf("AADSTS%d", numeric) == code {
 			envelope.ErrorCodes = append(envelope.ErrorCodes, numeric)
 		}
 	}

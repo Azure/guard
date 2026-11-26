@@ -292,7 +292,7 @@ func assertGraphDiagnostic(t *testing.T, err error, sensitive, responseClass str
 	if err == nil {
 		t.Fatal("expected Graph failure")
 	}
-	for _, expected := range []string{"stage=graph", "dependency=ms_graph", "reason=GRAPH_FAILED", "faultDomain=unknown", responseClass} {
+	for _, expected := range []string{"stage=graph", "dependency=ms_graph", "reason=GRAPH_FAILED", responseClass} {
 		if !strings.Contains(err.Error(), expected) {
 			t.Errorf("missing %q in diagnostic: %s", expected, err)
 		}

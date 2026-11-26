@@ -32,10 +32,12 @@ import (
 	"time"
 
 	"go.kubeguard.dev/guard/auth/providers/azure/graph"
+	azureutils "go.kubeguard.dev/guard/util/azure"
 	errutils "go.kubeguard.dev/guard/util/error"
 
 	"github.com/coreos/go-oidc"
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	jsoniter "github.com/json-iterator/go"
 	"github.com/stretchr/testify/assert"
 	"gopkg.in/square/go-jose.v2"
@@ -44,6 +46,39 @@ import (
 )
 
 var jsonLib = jsoniter.ConfigCompatibleWithStandardLibrary
+
+type requestIDTokenVerifier struct {
+	requestID string
+}
+
+func (verifier *requestIDTokenVerifier) Verify(ctx context.Context, rawAccessToken string) (verifiedAccessToken, error) {
+	verifier.requestID = azureutils.GetRequestID(ctx)
+	return nil, fmt.Errorf("verification failed")
+}
+
+func TestCheckRequestID(t *testing.T) {
+	for _, existingID := range []string{"", "unknown", "6e73da71-96a3-4415-8c6a-a940cb1ba052"} {
+		t.Run(existingID, func(t *testing.T) {
+			ctx := context.Background()
+			if existingID != "" {
+				ctx = azureutils.WithRequestID(ctx, existingID)
+			}
+			verifier := &requestIDTokenVerifier{}
+			authenticator := Authenticator{verifier: verifier}
+			user, err := authenticator.Check(ctx, "invalid-token")
+			if err == nil || user != nil {
+				t.Fatal("verification failure must remain an authentication failure")
+			}
+			if existingID != "" && existingID != "unknown" {
+				if verifier.requestID != existingID {
+					t.Errorf("request ID changed: expected %s, got %s", existingID, verifier.requestID)
+				}
+			} else if _, err := uuid.Parse(verifier.requestID); err != nil {
+				t.Errorf("expected a generated UUID: %v", err)
+			}
+		})
+	}
+}
 
 const (
 	username                       = "nahid"

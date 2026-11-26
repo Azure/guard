@@ -40,6 +40,7 @@ import (
 	"gomodules.xyz/cert"
 	"gomodules.xyz/cert/certstore"
 	auth "k8s.io/api/authentication/v1"
+	"k8s.io/klog/v2"
 )
 
 func TestServeHTTP(t *testing.T) {
@@ -184,7 +185,13 @@ func TestGetAuthProviderClient(t *testing.T) {
 
 func TestAzureDependencyTokenReviewResponse(t *testing.T) {
 	const sensitive = "sensitive-upstream-body-and-token"
+	logState := klog.CaptureState()
+	defer logState.Restore()
+	var logs bytes.Buffer
+	klog.SetOutput(&logs)
+	klog.LogToStderr(false)
 	for _, upstreamStatus := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
+		logs.Reset()
 		upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 			writer.WriteHeader(upstreamStatus)
 			_, _ = writer.Write([]byte(`{"error":"invalid_grant","error_codes":[53003],"error_description":"` + sensitive + `"}`))
@@ -195,6 +202,12 @@ func TestAzureDependencyTokenReviewResponse(t *testing.T) {
 		if dependencyErr == nil {
 			t.Fatal("expected upstream failure")
 		}
+		dependencyErr = errors.Wrap(dependencyErr, "token refresh failed")
+		klog.Flush()
+		if strings.Count(logs.String(), "guard_azure_dependency_failure") != 1 {
+			t.Fatalf("expected one structured failure event: %s", logs.String())
+		}
+		loggedBytes := logs.Len()
 		for _, status := range []int{http.StatusUnauthorized, http.StatusOK} {
 			responseErr := dependencyErr
 			if status == http.StatusOK {
@@ -215,6 +228,15 @@ func TestAzureDependencyTokenReviewResponse(t *testing.T) {
 			if strings.Contains(writer.Body.String(), sensitive) {
 				t.Error("TokenReview exposed raw upstream response")
 			}
+			klog.Flush()
+			if logs.Len() != loggedBytes {
+				t.Errorf("response writer duplicated an already-reported failure: %s", logs.String())
+			}
 		}
+	}
+	printStackTrace(errors.New("ordinary provider failure"))
+	klog.Flush()
+	if !strings.Contains(logs.String(), "ordinary provider failure") {
+		t.Error("unreported provider errors must still be logged")
 	}
 }

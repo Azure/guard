@@ -18,10 +18,14 @@ package graph
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/go-logr/logr/funcr"
@@ -143,7 +147,7 @@ func TestAKSTokenProviderDiagnostics(t *testing.T) {
 			expected: []string{
 				"stage=obo", "dependency=aks_obo", "reason=OBO_POLICY_BLOCKED",
 				"responseClass=client_error", "upstreamStatus=400", "aadCode=AADSTS53003",
-				"faultDomain=unknown", "upstreamRequestID=6e73da71-96a3-4415-8c6a-a940cb1ba052",
+				"upstreamRequestID=6e73da71-96a3-4415-8c6a-a940cb1ba052",
 				"upstreamCorrelationID=6e73da71-96a3-4415-8c6a-a940cb1ba053",
 			},
 		},
@@ -168,7 +172,7 @@ func TestAKSTokenProviderDiagnostics(t *testing.T) {
 			body:   `{"error":"server_error","error_codes":[53003]}`,
 			expected: []string{
 				"reason=OBO_POLICY_BLOCKED", "responseClass=server_error",
-				"upstreamStatus=500", "aadCode=AADSTS53003", "faultDomain=unknown",
+				"upstreamStatus=500", "aadCode=AADSTS53003",
 			},
 		},
 		{
@@ -205,10 +209,26 @@ func TestAKSTokenProviderDiagnostics(t *testing.T) {
 			expected: []string{"reason=OBO_FAILED", "responseClass=invalid_response", "upstreamStatus=200"},
 		},
 		{
+			name:     "unexpected successful status",
+			status:   http.StatusCreated,
+			body:     `{}`,
+			expected: []string{"reason=OBO_FAILED", "responseClass=unexpected_status", "upstreamStatus=201"},
+		},
+		{
+			name:     "unexpected no content status",
+			status:   http.StatusNoContent,
+			expected: []string{"reason=OBO_FAILED", "responseClass=unexpected_status", "upstreamStatus=204"},
+		},
+		{
+			name:     "unfollowed redirect",
+			status:   http.StatusFound,
+			expected: []string{"reason=OBO_FAILED", "responseClass=unexpected_status", "upstreamStatus=302"},
+		},
+		{
 			name:     "unsafe upstream identifiers",
 			status:   http.StatusBadRequest,
 			body:     `{"trace_id":"` + sensitive + `","correlation_id":"` + sensitive + `"}`,
-			expected: []string{"reason=OBO_FAILED", "faultDomain=unknown"},
+			expected: []string{"reason=OBO_FAILED"},
 			absent:   []string{"upstreamRequestID=", "upstreamCorrelationID="},
 		},
 	}
@@ -254,7 +274,7 @@ func TestAKSTokenProviderDiagnostics(t *testing.T) {
 					t.Errorf("expected %q in diagnostic: %.1000s", expected, message)
 				}
 			}
-			for _, absent := range append(testCase.absent, sensitive, "faultDomain=customer", "faultDomain=server") {
+			for _, absent := range append(testCase.absent, sensitive, "faultDomain", "transportCause=") {
 				if strings.Contains(message, absent) || strings.Contains(logs.String(), absent) {
 					t.Errorf("unexpected %q in diagnostic: %.1000s", absent, message)
 				}
@@ -272,7 +292,90 @@ func TestAKSTokenProviderTransportDiagnostics(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected original cancellation to remain discoverable: %v", err)
 	}
-	if !strings.Contains(err.Error(), "responseClass=transport_error") || strings.Contains(err.Error(), sensitive) {
+	if !strings.Contains(err.Error(), "responseClass=transport_error") || !strings.Contains(err.Error(), "transportCause=canceled") || strings.Contains(err.Error(), sensitive) {
 		t.Errorf("expected safe transport diagnostic: %v", err)
+	}
+}
+
+func TestDependencyTransportCauses(t *testing.T) {
+	const sensitive = "sensitive-transport-error-and-request-url"
+	testCases := []struct {
+		name     string
+		cause    error
+		expected string
+	}{
+		{"deadline", context.DeadlineExceeded, "timeout"},
+		{"cancellation", context.Canceled, "canceled"},
+		{"DNS", &net.DNSError{Err: sensitive, Name: sensitive}, "dns"},
+		{"network timeout", &net.OpError{Op: "dial", Err: &net.DNSError{Err: sensitive, IsTimeout: true}}, "timeout"},
+		{"certificate", &tls.CertificateVerificationError{Err: errors.New(sensitive)}, "tls"},
+		{"refused", syscall.ECONNREFUSED, "refused"},
+		{"unknown", errors.New(sensitive), "other"},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			request, err := http.NewRequest(http.MethodPost, "https://example.invalid/"+sensitive, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			addDependencyCorrelation(request)
+			cause := &url.Error{Op: "Post", URL: request.URL.String(), Err: testCase.cause}
+			var logs strings.Builder
+			logger := funcr.New(func(prefix, args string) {
+				logs.WriteString(prefix)
+				logs.WriteString(args)
+			}, funcr.Options{Verbosity: 10})
+			failure := dependencyFailure(klog.NewContext(context.Background(), logger), "obo", "aks_obo", request, nil, cause)
+			if !errors.Is(failure, testCase.cause) || !strings.Contains(failure.Error(), "transportCause="+testCase.expected) {
+				t.Errorf("expected preserved %s cause and safe classification: %v", testCase.expected, failure)
+			}
+			if !strings.Contains(logs.String(), testCase.expected) {
+				t.Errorf("missing transport classification in log: %s", logs.String())
+			}
+			if strings.Contains(fmt.Sprintf("%+v", failure), sensitive) || strings.Contains(logs.String(), sensitive) {
+				t.Error("transport diagnostic exposed a request URL or cause text")
+			}
+		})
+	}
+}
+
+func TestAKSTokenProviderErrorCodes(t *testing.T) {
+	testCases := []struct {
+		name string
+		code string
+	}{
+		{"unfamiliar identifier", "Unlisted_Code-42"},
+		{"whitespace", "invalid code"},
+		{"log injection", "invalid\ncode"},
+		{"URL", "https://example.invalid/error"},
+		{"principal", "user@example.invalid"},
+		{"oversized", strings.Repeat("x", diagnosticCodeLimit+1)},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			body, err := json.Marshal(map[string]string{"error": testCase.code, "error_description": "sensitive-body"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := startTestServer(t, func(writer http.ResponseWriter, request *http.Request) {
+				writer.WriteHeader(http.StatusBadRequest)
+				_, _ = writer.Write(body)
+			})
+			defer stopTestServer(t, server)
+			_, failure := NewAKSTokenProvider(server.URL, "tenant").Acquire(context.Background(), "token")
+			if failure == nil {
+				t.Fatal("expected acquisition failure")
+			}
+			if testCase.name == "unfamiliar identifier" {
+				if !strings.Contains(failure.Error(), "upstreamCode="+testCase.code) {
+					t.Errorf("unknown valid code was dropped: %v", failure)
+				}
+			} else if strings.Contains(failure.Error(), "upstreamCode=") {
+				t.Errorf("unsafe code was retained: %v", failure)
+			}
+			if strings.Contains(failure.Error(), "sensitive-body") {
+				t.Error("diagnostic exposed the upstream description")
+			}
+		})
 	}
 }
