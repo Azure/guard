@@ -704,7 +704,7 @@ func newCacheKeyBuilder(subRevReq *authzv1.SubjectAccessReviewSpec, shape cacheK
 	c.addStringSlice(subRevReq.Extra["oid"])
 	groups := getValidSecurityGroups(subRevReq.Groups)
 	slices.Sort(groups)
-	c.addStringSlice(groups)
+	c.addStringSlice(slices.Compact(groups))
 	return c
 }
 
@@ -748,7 +748,8 @@ func cachedSubresource(attr *authzv1.ResourceAttributes, allowSubresourceTypeChe
 // encoding is length-prefixed and hashed rather than joined. A resource request keys
 // on namespace, API group, the action derived by getResourceAndAction and the
 // subresource selected by cachedSubresource; a non-resource request keys on the path
-// and the action from getActionName.
+// and the action from getActionName. Every key also covers the subject, written by
+// newCacheKeyBuilder: the user, UID, "oid" extra values and valid security groups.
 func getResultCacheKey(subRevReq *authzv1.SubjectAccessReviewSpec, allowSubresourceTypeCheck bool) string {
 	switch {
 	case subRevReq.ResourceAttributes != nil:

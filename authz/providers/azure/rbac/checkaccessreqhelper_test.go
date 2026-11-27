@@ -1856,6 +1856,10 @@ func Test_getResultCacheKey_groupsKeyedAsSentToCheckAccess(t *testing.T) {
 	if got := getResultCacheKey(withNonUUID, false); got != want {
 		t.Errorf("added non-UUID group: key = %q, want %q", got, want)
 	}
+	withDuplicate := request(cacheKeyTestSecurityGroupA, cacheKeyTestSecurityGroupB, cacheKeyTestSecurityGroupA)
+	if got := getResultCacheKey(withDuplicate, false); got != want {
+		t.Errorf("duplicate group: key = %q, want %q", got, want)
+	}
 	if original := []string{cacheKeyTestSecurityGroupB, cacheKeyTestSecurityGroupA}; !reflect.DeepEqual(reordered.Groups, original) {
 		t.Errorf("getResultCacheKey() changed the request's Groups to %v, want %v", reordered.Groups, original)
 	}
