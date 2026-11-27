@@ -1706,7 +1706,7 @@ func cacheKeyDistinctCases() []cacheKeyCase {
 	}, cacheKeyIdentityCases()...)
 }
 
-// cacheKeyIdentityCases returns one user's requests whose CheckAccess subjects differ.
+// cacheKeyIdentityCases returns one user's requests whose identity fields differ.
 func cacheKeyIdentityCases() []cacheKeyCase {
 	shapes := []struct {
 		name string
@@ -1734,8 +1734,11 @@ func cacheKeyIdentityCases() []cacheKeyCase {
 			identityCase("an oid", "", []string{cacheKeyTestOID}, nil),
 			identityCase("another oid", "", []string{cacheKeyTestOtherOID}, nil),
 			identityCase("two oids", "", []string{cacheKeyTestOID, cacheKeyTestOtherOID}, nil),
+			identityCase("two oids in the other order", "", []string{cacheKeyTestOtherOID, cacheKeyTestOID}, nil),
+			identityCase("a repeated oid", "", []string{cacheKeyTestOID, cacheKeyTestOID}, nil),
 			identityCase("an empty value before the oid", "", []string{"", cacheKeyTestOID}, nil),
 			identityCase("an oid and a valid group", "", []string{cacheKeyTestOID}, []string{cacheKeyTestSecurityGroupA}),
+			identityCase("an oid and another valid group", "", []string{cacheKeyTestOID}, []string{cacheKeyTestSecurityGroupB}),
 			identityCase("an oid and two valid groups", "", []string{cacheKeyTestOID},
 				[]string{cacheKeyTestSecurityGroupA, cacheKeyTestSecurityGroupB}),
 			identityCase("an oid and a UID", "uid-1", []string{cacheKeyTestOID}, nil),
