@@ -35,6 +35,7 @@ import (
 	errutils "go.kubeguard.dev/guard/util/error"
 	"go.kubeguard.dev/guard/util/httpclient/httpclienttesting"
 
+	checkaccess "github.com/Azure/checkaccess-v2-go-sdk/client"
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/assert"
 	authzv1 "k8s.io/api/authorization/v1"
@@ -222,19 +223,22 @@ type checkAccessStub struct {
 	subjects []rbac.SubjectInfoAttributes
 }
 
+// record stores subject and reports whether the stub allows it.
+func (s *checkAccessStub) record(subject rbac.SubjectInfoAttributes) bool {
+	s.mu.Lock()
+	s.subjects = append(s.subjects, subject)
+	s.mu.Unlock()
+	return subject.ObjectId == allowedObjectID || slices.Contains(subject.Groups, allowedGroupID)
+}
+
 func (s *checkAccessStub) checkAccess(w http.ResponseWriter, r *http.Request) {
 	var req rbac.CheckAccessRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	subject := req.Subject.Attributes
-	s.mu.Lock()
-	s.subjects = append(s.subjects, subject)
-	s.mu.Unlock()
-
 	decision := "NotAllowed"
-	if subject.ObjectId == allowedObjectID || slices.Contains(subject.Groups, allowedGroupID) {
+	if s.record(req.Subject.Attributes) {
 		decision = "Allowed"
 	}
 	decisions := make([]rbac.AuthorizationDecision, 0, len(req.Actions))
@@ -242,6 +246,24 @@ func (s *checkAccessStub) checkAccess(w http.ResponseWriter, r *http.Request) {
 		decisions = append(decisions, rbac.AuthorizationDecision{Decision: decision, ActionId: action.Id, IsDataAction: true})
 	}
 	_ = json.NewEncoder(w).Encode(decisions)
+}
+
+func (s *checkAccessStub) checkAccessV2(w http.ResponseWriter, r *http.Request) {
+	var req checkaccess.AuthorizationRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	subject := req.Subject.Attributes
+	decision := checkaccess.NotAllowed
+	if s.record(rbac.SubjectInfoAttributes{ObjectId: subject.ObjectId, Groups: subject.Groups}) {
+		decision = checkaccess.Allowed
+	}
+	var resp checkaccess.AuthorizationDecisionResponse
+	for _, action := range req.Actions {
+		resp.Value = append(resp.Value, checkaccess.AuthorizationDecision{ActionId: action.Id, AccessDecision: decision, IsDataAction: true})
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (s *checkAccessStub) recorded() []rbac.SubjectInfoAttributes {
@@ -256,14 +278,18 @@ type subjectHarness struct {
 	store      authz.Store
 }
 
-func newSubjectHarness(t *testing.T) *subjectHarness {
+func newSubjectHarness(t *testing.T, useCheckAccessV2 bool) *subjectHarness {
 	t.Helper()
 	stub := &checkAccessStub{}
 	router := chi.NewRouter()
 	router.Post("/login/*", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"token_type":"Bearer","expires_on":4102444800,"access_token":"t"}`))
 	})
-	router.Post("/arm/*", stub.checkAccess)
+	if useCheckAccessV2 {
+		router.Post("/pdp/*", stub.checkAccessV2)
+	} else {
+		router.Post("/arm/*", stub.checkAccess)
+	}
 	srv := httptest.NewTLSServer(router)
 	t.Cleanup(srv.Close)
 
@@ -271,6 +297,9 @@ func newSubjectHarness(t *testing.T) *subjectHarness {
 		AuthzMode:        authzOpts.AKSAuthzMode,
 		ResourceId:       subjectTestClusterID,
 		AKSAuthzTokenURL: srv.URL + "/login/token",
+		UseCheckAccessV2: useCheckAccessV2,
+		PDPEndpoint:      srv.URL + "/pdp",
+		PDPScope:         "https://authorization.azure.net/.default",
 	}
 	authzInfo := rbac.AuthzInfo{AADEndpoint: srv.URL + "/login/", ARMEndPoint: srv.URL + "/arm/"}
 	rbacClient, err := rbac.New(opts, auth.Options{TenantID: "tenant_id", HttpClientRetryCount: httpClientRetryCount}, &authzInfo)
@@ -311,10 +340,28 @@ type subjectStep struct {
 	allowed  bool
 }
 
+type subjectScenario struct {
+	name          string
+	first, second subjectStep
+}
+
+// subjectScenarios pairs two requests of one user whose CheckAccess subjects differ.
+func subjectScenarios() []subjectScenario {
+	own := []string{userGroupID}
+	ownAndAllowed := []string{userGroupID, allowedGroupID}
+	return []subjectScenario{
+		{"allowed object id, then own object id", subjectStep{allowedObjectID, own, true}, subjectStep{userObjectID, own, false}},
+		{"allowed group added, then own groups", subjectStep{userObjectID, ownAndAllowed, true}, subjectStep{userObjectID, own, false}},
+		{"denied object id, then allowed object id", subjectStep{userObjectID, own, false}, subjectStep{allowedObjectID, own, true}},
+	}
+}
+
+var namespacedCreatePods = authzv1.ResourceAttributes{Namespace: "dev", Resource: "pods", Verb: "create"}
+
 // runSubjectSteps runs steps on one harness; each must reach CheckAccess once, for its own subject.
-func runSubjectSteps(t *testing.T, attr authzv1.ResourceAttributes, steps ...subjectStep) {
+func runSubjectSteps(t *testing.T, useCheckAccessV2 bool, attr authzv1.ResourceAttributes, steps ...subjectStep) {
 	t.Helper()
-	h := newSubjectHarness(t)
+	h := newSubjectHarness(t, useCheckAccessV2)
 	for i, s := range steps {
 		allowed, asked := h.check(t, subjectRequest(s.objectID, s.groups, attr))
 		assert.Equalf(t, s.allowed, allowed, "request %d verdict", i+1)
@@ -330,6 +377,7 @@ func TestCheck_cachedDecisionIsScopedToSubject(t *testing.T) {
 		attr authzv1.ResourceAttributes
 	}{
 		{"get configmaps", authzv1.ResourceAttributes{Namespace: "default", Resource: "configmaps", Verb: "get"}},
+		{"create pods", namespacedCreatePods},
 		{"create clusterrolebindings", authzv1.ResourceAttributes{
 			Group: "rbac.authorization.k8s.io", Resource: "clusterrolebindings", Verb: "create",
 		}},
@@ -337,23 +385,22 @@ func TestCheck_cachedDecisionIsScopedToSubject(t *testing.T) {
 			Group: "rbac.authorization.k8s.io", Resource: "clusterroles", Verb: "escalate",
 		}},
 	}
-	own := []string{userGroupID}
-	ownAndAllowed := []string{userGroupID, allowedGroupID}
-	scenarios := []struct {
-		name          string
-		first, second subjectStep
-	}{
-		{"allowed object id, then own object id", subjectStep{allowedObjectID, own, true}, subjectStep{userObjectID, own, false}},
-		{"allowed group added, then own groups", subjectStep{userObjectID, ownAndAllowed, true}, subjectStep{userObjectID, own, false}},
-		{"denied object id, then allowed object id", subjectStep{userObjectID, own, false}, subjectStep{allowedObjectID, own, true}},
-	}
 
 	for _, req := range requests {
-		for _, sc := range scenarios {
+		for _, sc := range subjectScenarios() {
 			t.Run(req.name+"/"+sc.name, func(t *testing.T) {
-				runSubjectSteps(t, req.attr, sc.first, sc.second)
+				runSubjectSteps(t, false, req.attr, sc.first, sc.second)
 			})
 		}
+	}
+}
+
+// TestCheck_cachedDecisionIsScopedToSubjectV2 runs the subject scenarios through CheckAccess v2.
+func TestCheck_cachedDecisionIsScopedToSubjectV2(t *testing.T) {
+	for _, sc := range subjectScenarios() {
+		t.Run(sc.name, func(t *testing.T) {
+			runSubjectSteps(t, true, namespacedCreatePods, sc.first, sc.second)
+		})
 	}
 }
 
@@ -372,7 +419,7 @@ func TestCheck_cachedDecisionIsReusedForSameSubject(t *testing.T) {
 		{"denied", userObjectID, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newSubjectHarness(t)
+			h := newSubjectHarness(t, false)
 			firstAllowed, firstAsked := h.check(t, subjectRequest(tc.objectID, groups, attr))
 			assert.Equal(t, tc.allowed, firstAllowed)
 			assert.Len(t, firstAsked, 1)
