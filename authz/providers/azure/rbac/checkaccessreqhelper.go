@@ -337,9 +337,11 @@ func getDataActions(ctx context.Context, subRevReq *authzv1.SubjectAccessReviewS
 	if subRevReq.ResourceAttributes != nil {
 		storedOperationsMap := getStoredOperationsMap()
 
+		// A custom resource is recognised only by its absence from the operations map, which discovery fills.
 		isCustomerResourceTypeCheckAvailable := allowCustomResourceTypeCheck && len(storedOperationsMap) != 0
 		if !isCustomerResourceTypeCheckAvailable {
-			log.V(5).Info("CustomResourceTypeCheck feature is not available", "allowCustomResourceTypeCheck", allowCustomResourceTypeCheck, "operationsMapAvailable", len(storedOperationsMap) != 0)
+			log.V(5).Info("CustomResourceTypeCheck unavailable; request is not classified as a custom resource",
+				"allowCustomResourceTypeCheck", allowCustomResourceTypeCheck, "operationsMapAvailable", len(storedOperationsMap) != 0)
 		}
 
 		if subRevReq.ResourceAttributes.Resource != "*" && subRevReq.ResourceAttributes.Group != "*" && subRevReq.ResourceAttributes.Verb != "*" {
@@ -680,19 +682,12 @@ const (
 )
 
 // cacheKeyBuilder encodes the fields that identify a CheckAccess result into an
-// unambiguous byte string and hashes it. The layout follows buildKey in upstream
-// k8s.io/apiserver/pkg/endpoints/filters/impersonation/cache.go.
-//
-// Every variable-length field carries a uint32 big-endian length prefix, so no
-// field value can move a field boundary: two requests share an encoding only when
-// every field is byte-for-byte equal. Joining caller-influenced fields with a
-// separator instead leaves the boundaries ambiguous, because a field may contain
-// the separator, may be rewritten by normalization (path.Clean resolving ".."), or
-// may be replaced by a placeholder that another field can also spell (MSRC 132991).
-//
-// build appends the requestor's user name to the hash in clear text. The hash is
-// always 64 characters, so the suffix boundary is fixed and two keys are equal only
-// if their users are equal. Hashing keeps the other fields from growing the key.
+// unambiguous byte string and hashes it, following buildKey in upstream
+// k8s.io/apiserver/pkg/endpoints/filters/impersonation/cache.go. Every variable-length
+// field carries a uint32 big-endian length prefix, so no field value can move a field
+// boundary and two requests share an encoding only when every field is byte-for-byte
+// equal. build appends the requestor's user name to the fixed-width digest in clear
+// text, so two keys are equal only if their users are equal.
 type cacheKeyBuilder struct {
 	user    string
 	builder []byte
@@ -748,13 +743,12 @@ func cachedSubresource(attr *authzv1.ResourceAttributes, allowSubresourceTypeChe
 	return ""
 }
 
-// getResultCacheKey returns the key under which the CheckAccess result for
-// subRevReq is cached. See cacheKeyBuilder for why the encoding is length-prefixed
-// and hashed rather than joined.
-//
-// Verbs that map to the same action share one cache entry, because the resource
-// branch keys on the derived action from getResourceAndAction, which maps get, list
-// and watch onto "read", and the non-resource branch keys on getActionName.
+// getResultCacheKey returns the key under which the CheckAccess result for the
+// SubjectAccessReview spec subRevReq is cached; see cacheKeyBuilder for why the
+// encoding is length-prefixed and hashed rather than joined. A resource request keys
+// on namespace, API group, the action derived by getResourceAndAction and the
+// subresource selected by cachedSubresource; a non-resource request keys on the path
+// and the action from getActionName.
 func getResultCacheKey(subRevReq *authzv1.SubjectAccessReviewSpec, allowSubresourceTypeCheck bool) string {
 	switch {
 	case subRevReq.ResourceAttributes != nil:
@@ -897,6 +891,14 @@ func ConvertCheckAccessResponse(ctx context.Context, username string, body []byt
 	err := json.Unmarshal(body, &response)
 	if err != nil {
 		return nil, errutils.WithCode(fmt.Errorf("Error in unmarshalling check access response: %w", err), http.StatusInternalServerError)
+	}
+
+	// An empty array satisfies the "no denied result" branch below, which then reads
+	// response[0] and panics. The panic happens in an errgroup child goroutine, where
+	// neither errgroup nor the server's recovery middleware can catch it, so it takes
+	// the whole process down. Absent any decision there is nothing to honour: fail closed.
+	if len(response) == 0 {
+		return nil, errutils.WithCode(fmt.Errorf("Check access response contained no authorization decisions"), http.StatusInternalServerError)
 	}
 
 	deniedResultFound := slices.IndexFunc(response, func(a AuthorizationDecision) bool { return strings.ToLower(a.Decision) != Allowed })
