@@ -18,6 +18,7 @@ package graph
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -66,22 +67,23 @@ func (u *oboTokenProvider) Acquire(ctx context.Context, token string) (AuthRespo
 		return authResp, errors.Wrap(err, "failed to create request")
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	addDependencyCorrelation(req)
 
 	resp, err := u.client.Do(req.WithContext(ctx))
 	if err != nil {
-		return authResp, dependencyFailure(ctx, "obo", "entra_obo", req, nil, err)
+		return authResp, dependencyFailure(ctx, "obo", "entra_obo", req, nil, errors.Wrap(err, "failed to send request"))
 	}
 	defer func() {
 		_ = resp.Body.Close()
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return authResp, dependencyFailure(ctx, "obo", "entra_obo", req, resp, nil)
+		data, _ := io.ReadAll(resp.Body)
+		failure := errors.Errorf("request %s failed with status code: %d and response: %s", req.URL.Path, resp.StatusCode, string(data))
+		return authResp, dependencyFailure(ctx, "obo", "entra_obo", req, resp, failure, data)
 	}
 	err = json.NewDecoder(resp.Body).Decode(&authResp)
 	if err != nil {
-		return authResp, dependencyFailure(ctx, "obo", "entra_obo", req, resp, err)
+		return authResp, dependencyFailure(ctx, "obo", "entra_obo", req, resp, errors.Wrapf(err, "failed to decode response for request %s", req.URL.Path))
 	}
 
 	return authResp, nil

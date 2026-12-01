@@ -19,6 +19,7 @@ package graph
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 
 	"go.kubeguard.dev/guard/util/httpclient"
@@ -80,22 +81,27 @@ func (u *aksTokenProvider) Acquire(ctx context.Context, token string) (AuthRespo
 		return authResp, errors.Wrap(err, "failed to create request")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	addDependencyCorrelation(req)
+	stage, dependency := "obo", "aks_obo"
+	if token == "" {
+		stage, dependency = "authz_token", "aks_token_service"
+	}
 
 	resp, err := u.client.Do(req.WithContext(ctx))
 	if err != nil {
-		return authResp, dependencyFailure(ctx, "obo", "aks_obo", req, nil, err)
+		return authResp, dependencyFailure(ctx, stage, dependency, req, nil, errors.Wrap(err, "failed to send request"))
 	}
 	defer func() {
 		_ = resp.Body.Close()
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return authResp, dependencyFailure(ctx, "obo", "aks_obo", req, resp, nil)
+		data, _ := io.ReadAll(resp.Body)
+		failure := errors.Errorf("request failed with status code: %d and response: %s", resp.StatusCode, string(data))
+		return authResp, dependencyFailure(ctx, stage, dependency, req, resp, failure, data)
 	}
 	err = json.NewDecoder(resp.Body).Decode(&authResp)
 	if err != nil {
-		return authResp, dependencyFailure(ctx, "obo", "aks_obo", req, resp, err)
+		return authResp, dependencyFailure(ctx, stage, dependency, req, resp, errors.Wrapf(err, "failed to decode response"))
 	}
 
 	return authResp, nil

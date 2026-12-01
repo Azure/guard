@@ -17,6 +17,7 @@ limitations under the License.
 package graph
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	stdjson "encoding/json"
@@ -39,6 +40,7 @@ const (
 )
 
 type dependencyError struct {
+	ctx                   context.Context
 	stage                 string
 	dependency            string
 	reason                string
@@ -61,12 +63,12 @@ func (failure *dependencyError) fields() []interface{} {
 		"dependency", failure.dependency,
 		"reason", failure.reason,
 		"responseClass", failure.responseClass,
-		"correlationID", failure.correlationID,
 	}
 	if failure.upstreamStatus != 0 {
 		fields = append(fields, "upstreamStatus", failure.upstreamStatus)
 	}
 	for _, field := range []struct{ name, value string }{
+		{"correlationID", failure.correlationID},
 		{"transportCause", failure.transportCause},
 		{"aadCode", failure.aadCode},
 		{"upstreamCode", failure.upstreamCode},
@@ -83,35 +85,43 @@ func (failure *dependencyError) fields() []interface{} {
 }
 
 func (failure *dependencyError) Error() string {
-	fields := failure.fields()
-	parts := make([]string, 0, len(fields)/2)
-	for index := 0; index < len(fields); index += 2 {
-		parts = append(parts, fmt.Sprintf("%s=%v", fields[index], fields[index+1]))
-	}
-	return "Azure dependency request failed: " + strings.Join(parts, " ")
+	return failure.cause.Error()
 }
 
 func (failure *dependencyError) Unwrap() error { return failure.cause }
 
-func (failure *dependencyError) AlreadyLogged() bool { return true }
+func (failure *dependencyError) Cause() error { return failure.cause }
 
-func addDependencyCorrelation(request *http.Request) {
-	correlationID := uuid.New().String()
-	request.Header.Set("client-request-id", correlationID)
-	request.Header.Set("x-ms-correlation-request-id", correlationID)
+func (failure *dependencyError) LogDiagnostic() {
+	fields := append([]interface{}{"event", "guard_azure_dependency_failure"}, failure.fields()...)
+	klog.FromContext(failure.ctx).Error(nil, "Azure dependency request failed", fields...)
 }
 
-func dependencyFailure(ctx context.Context, stage, dependency string, request *http.Request, response *http.Response, cause error) error {
+func copyDependencyDiagnostic(source, cause error) error {
+	var failure *dependencyError
+	if errors.As(source, &failure) {
+		copied := *failure
+		copied.cause = cause
+		return &copied
+	}
+	return cause
+}
+
+func dependencyFailure(ctx context.Context, stage, dependency string, request *http.Request, response *http.Response, cause error, body ...[]byte) error {
 	failure := &dependencyError{
+		ctx:           ctx,
 		stage:         stage,
 		dependency:    dependency,
 		reason:        "OBO_FAILED",
 		responseClass: "transport_error",
-		correlationID: request.Header.Get("client-request-id"),
+		correlationID: diagnosticID(request.Header.Get("client-request-id")),
 		cause:         cause,
 	}
 	if stage == "graph" {
 		failure.reason = "GRAPH_FAILED"
+	}
+	if stage == "authz_token" {
+		failure.reason = "AUTHZ_TOKEN_FAILED"
 	}
 	if response == nil {
 		failure.transportCause = classifyTransportCause(cause)
@@ -120,7 +130,7 @@ func dependencyFailure(ctx context.Context, stage, dependency string, request *h
 		failure.upstreamStatus = response.StatusCode
 		failure.responseClass = "unexpected_status"
 		switch {
-		case cause != nil:
+		case response.StatusCode == http.StatusOK:
 			failure.responseClass = "invalid_response"
 		case response.StatusCode >= 500:
 			failure.responseClass = "server_error"
@@ -132,12 +142,10 @@ func dependencyFailure(ctx context.Context, stage, dependency string, request *h
 			failure.upstreamRequestID = diagnosticID(response.Header.Get("x-ms-request-id"))
 		}
 		failure.upstreamCorrelationID = diagnosticID(response.Header.Get("x-ms-correlation-request-id"))
-		if cause == nil {
-			failure.readMetadata(response.Body)
+		if len(body) > 0 {
+			failure.readMetadata(bytes.NewReader(body[0]))
 		}
 	}
-	fields := append([]interface{}{"event", "guard_azure_dependency_failure"}, failure.fields()...)
-	klog.FromContext(ctx).Info("Azure dependency request failed", fields...)
 	return failure
 }
 

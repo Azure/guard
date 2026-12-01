@@ -17,10 +17,12 @@ limitations under the License.
 package graph
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -28,8 +30,6 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/go-logr/logr/funcr"
-	"github.com/google/uuid"
 	"k8s.io/klog/v2"
 )
 
@@ -137,6 +137,7 @@ func TestAKSTokenProviderDiagnostics(t *testing.T) {
 		status   int
 		body     string
 		headers  http.Header
+		authz    bool
 		expected []string
 		absent   []string
 	}{
@@ -174,6 +175,14 @@ func TestAKSTokenProviderDiagnostics(t *testing.T) {
 				"reason=OBO_POLICY_BLOCKED", "responseClass=server_error",
 				"upstreamStatus=500", "aadCode=AADSTS53003",
 			},
+		},
+		{
+			name:     "authz service token is not labeled OBO",
+			status:   http.StatusServiceUnavailable,
+			body:     `{"error":"server_error"}`,
+			authz:    true,
+			expected: []string{"stage=authz_token", "dependency=aks_token_service", "reason=AUTHZ_TOKEN_FAILED", "upstreamStatus=503"},
+			absent:   []string{"reason=OBO_FAILED"},
 		},
 		{
 			name:     "server failure without aad code",
@@ -234,9 +243,9 @@ func TestAKSTokenProviderDiagnostics(t *testing.T) {
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			requestIDs := make(chan string, 1)
+			requestHeaders := make(chan http.Header, 1)
 			server := startTestServer(t, func(writer http.ResponseWriter, request *http.Request) {
-				requestIDs <- request.Header.Get("x-ms-correlation-request-id")
+				requestHeaders <- request.Header.Clone()
 				for name, values := range testCase.headers {
 					writer.Header()[name] = values
 				}
@@ -245,29 +254,42 @@ func TestAKSTokenProviderDiagnostics(t *testing.T) {
 			})
 			defer stopTestServer(t, server)
 			provider := NewAKSTokenProvider(server.URL, "tenant")
-			var logs strings.Builder
-			logger := funcr.New(func(prefix, args string) {
-				logs.WriteString(prefix)
-				logs.WriteString(args)
-			}, funcr.Options{Verbosity: 10}).WithValues("requestID", "guard-request")
-			ctx := klog.NewContext(context.Background(), logger)
-			_, err := provider.Acquire(ctx, sensitive)
+			logs := captureDiagnosticLogs(t)
+			token := sensitive
+			if testCase.authz {
+				token = ""
+			}
+			_, err := provider.Acquire(context.Background(), token)
 			if err == nil {
 				t.Fatal("expected acquisition failure")
 			}
-			correlationID := <-requestIDs
-			if _, parseErr := uuid.Parse(correlationID); parseErr != nil {
-				t.Fatalf("expected outgoing correlation UUID: %v", parseErr)
+			headers := <-requestHeaders
+			for _, name := range []string{"client-request-id", "x-ms-correlation-request-id", "return-client-request-id"} {
+				if headers.Get(name) != "" {
+					t.Errorf("logging must not add outgoing header %s", name)
+				}
 			}
-			message := err.Error()
-			if strings.Contains(message, "guard_azure_dependency_failure") {
-				t.Error("returned errors must not duplicate the structured event marker")
+			if testCase.status != http.StatusOK {
+				expected := fmt.Sprintf("request failed with status code: %d and response: %s", testCase.status, testCase.body)
+				if err.Error() != expected {
+					t.Errorf("returned error differs from baseline: %.1000s", err)
+				}
+			} else if !strings.HasPrefix(err.Error(), "failed to decode response: ") {
+				t.Errorf("decode error differs from baseline: %v", err)
 			}
-			if !strings.Contains(message, "correlationID="+correlationID) {
-				t.Error("diagnostic did not retain the outgoing correlation ID")
+			klog.Flush()
+			if logs.Len() != 0 {
+				t.Fatal("acquisition must not log an error the caller may tolerate")
 			}
-			if strings.Count(logs.String(), "guard_azure_dependency_failure") != 1 || !strings.Contains(logs.String(), "guard-request") {
-				t.Errorf("expected one structured event with parent request ID: %s", logs.String())
+			var failure *dependencyError
+			if !errors.As(err, &failure) {
+				t.Fatal("missing logging annotation")
+			}
+			message := diagnosticText(t, err)
+			failure.LogDiagnostic()
+			klog.Flush()
+			if strings.Count(logs.String(), "guard_azure_dependency_failure") != 1 || !strings.HasPrefix(logs.String(), "E") {
+				t.Errorf("expected one ERROR diagnostic: %s", logs.String())
 			}
 			for _, expected := range testCase.expected {
 				if !strings.Contains(message, expected) {
@@ -292,8 +314,12 @@ func TestAKSTokenProviderTransportDiagnostics(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected original cancellation to remain discoverable: %v", err)
 	}
-	if !strings.Contains(err.Error(), "responseClass=transport_error") || !strings.Contains(err.Error(), "transportCause=canceled") || strings.Contains(err.Error(), sensitive) {
-		t.Errorf("expected safe transport diagnostic: %v", err)
+	message := diagnosticText(t, err)
+	if !strings.Contains(message, "responseClass=transport_error") || !strings.Contains(message, "transportCause=canceled") || strings.Contains(message, sensitive) {
+		t.Errorf("expected safe transport diagnostic: %s", message)
+	}
+	if !strings.HasPrefix(err.Error(), "failed to send request: ") {
+		t.Errorf("transport error differs from baseline: %v", err)
 	}
 }
 
@@ -318,21 +344,18 @@ func TestDependencyTransportCauses(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			addDependencyCorrelation(request)
 			cause := &url.Error{Op: "Post", URL: request.URL.String(), Err: testCase.cause}
-			var logs strings.Builder
-			logger := funcr.New(func(prefix, args string) {
-				logs.WriteString(prefix)
-				logs.WriteString(args)
-			}, funcr.Options{Verbosity: 10})
-			failure := dependencyFailure(klog.NewContext(context.Background(), logger), "obo", "aks_obo", request, nil, cause)
-			if !errors.Is(failure, testCase.cause) || !strings.Contains(failure.Error(), "transportCause="+testCase.expected) {
+			logs := captureDiagnosticLogs(t)
+			failure := dependencyFailure(context.Background(), "obo", "aks_obo", request, nil, cause)
+			if !errors.Is(failure, testCase.cause) || failure.Error() != cause.Error() || !strings.Contains(diagnosticText(t, failure), "transportCause="+testCase.expected) {
 				t.Errorf("expected preserved %s cause and safe classification: %v", testCase.expected, failure)
 			}
+			failure.(*dependencyError).LogDiagnostic()
+			klog.Flush()
 			if !strings.Contains(logs.String(), testCase.expected) {
 				t.Errorf("missing transport classification in log: %s", logs.String())
 			}
-			if strings.Contains(fmt.Sprintf("%+v", failure), sensitive) || strings.Contains(logs.String(), sensitive) {
+			if strings.Contains(logs.String(), sensitive) {
 				t.Error("transport diagnostic exposed a request URL or cause text")
 			}
 		})
@@ -366,16 +389,42 @@ func TestAKSTokenProviderErrorCodes(t *testing.T) {
 			if failure == nil {
 				t.Fatal("expected acquisition failure")
 			}
+			message := diagnosticText(t, failure)
 			if testCase.name == "unfamiliar identifier" {
-				if !strings.Contains(failure.Error(), "upstreamCode="+testCase.code) {
+				if !strings.Contains(message, "upstreamCode="+testCase.code) {
 					t.Errorf("unknown valid code was dropped: %v", failure)
 				}
-			} else if strings.Contains(failure.Error(), "upstreamCode=") {
+			} else if strings.Contains(message, "upstreamCode=") {
 				t.Errorf("unsafe code was retained: %v", failure)
 			}
-			if strings.Contains(failure.Error(), "sensitive-body") {
+			if strings.Contains(message, "sensitive-body") {
 				t.Error("diagnostic exposed the upstream description")
 			}
 		})
 	}
+}
+
+func captureDiagnosticLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	state := klog.CaptureState()
+	t.Cleanup(state.Restore)
+	var logs bytes.Buffer
+	klog.SetOutput(io.Discard)
+	klog.SetOutputBySeverity("ERROR", &logs)
+	klog.LogToStderr(false)
+	return &logs
+}
+
+func diagnosticText(t *testing.T, err error) string {
+	t.Helper()
+	var failure *dependencyError
+	if !errors.As(err, &failure) {
+		t.Fatalf("expected dependency diagnostic, got %T", err)
+	}
+	fields := failure.fields()
+	var text strings.Builder
+	for index := 0; index < len(fields); index += 2 {
+		_, _ = fmt.Fprintf(&text, "%s=%v ", fields[index], fields[index+1])
+	}
+	return text.String()
 }

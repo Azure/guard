@@ -292,13 +292,14 @@ func assertGraphDiagnostic(t *testing.T, err error, sensitive, responseClass str
 	if err == nil {
 		t.Fatal("expected Graph failure")
 	}
+	message := diagnosticText(t, err)
 	for _, expected := range []string{"stage=graph", "dependency=ms_graph", "reason=GRAPH_FAILED", responseClass} {
-		if !strings.Contains(err.Error(), expected) {
-			t.Errorf("missing %q in diagnostic: %s", expected, err)
+		if !strings.Contains(message, expected) {
+			t.Errorf("missing %q in log fields: %s", expected, message)
 		}
 	}
-	if strings.Contains(err.Error(), sensitive) {
-		t.Errorf("diagnostic exposed sensitive data: %s", err)
+	if strings.Contains(message, sensitive) {
+		t.Errorf("log fields exposed sensitive data: %s", message)
 	}
 }
 
@@ -634,7 +635,7 @@ func TestGetGroupsForServicePrincipal(t *testing.T) {
 		if groups != nil {
 			t.Error("Group list should be nil")
 		}
-		if !strings.Contains(err.Error(), "upstreamStatus=500") {
+		if !strings.Contains(err.Error(), "failed with status code: 500") {
 			t.Errorf("Expected status code in error, got: %s", err.Error())
 		}
 	})
@@ -669,7 +670,7 @@ func TestGetGroupsForServicePrincipal(t *testing.T) {
 		if groups != nil {
 			t.Error("Group list should be nil")
 		}
-		if !strings.Contains(err.Error(), "responseClass=invalid_response") {
+		if !strings.Contains(err.Error(), "failed to decode response for request") {
 			t.Errorf("Expected decode error, got: %s", err.Error())
 		}
 	})

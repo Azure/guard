@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -40,6 +42,7 @@ import (
 	"gomodules.xyz/cert"
 	"gomodules.xyz/cert/certstore"
 	auth "k8s.io/api/authentication/v1"
+	authzv1 "k8s.io/api/authorization/v1"
 	"k8s.io/klog/v2"
 )
 
@@ -188,13 +191,15 @@ func TestAzureDependencyTokenReviewResponse(t *testing.T) {
 	logState := klog.CaptureState()
 	defer logState.Restore()
 	var logs bytes.Buffer
-	klog.SetOutput(&logs)
+	klog.SetOutput(io.Discard)
+	klog.SetOutputBySeverity("ERROR", &logs)
 	klog.LogToStderr(false)
 	for _, upstreamStatus := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
 		logs.Reset()
+		body := `{"error":"invalid_grant","error_codes":[53003],"error_description":"` + sensitive + `"}`
 		upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 			writer.WriteHeader(upstreamStatus)
-			_, _ = writer.Write([]byte(`{"error":"invalid_grant","error_codes":[53003],"error_description":"` + sensitive + `"}`))
+			_, _ = writer.Write([]byte(body))
 		}))
 		provider := graph.NewAKSTokenProvider(upstream.URL, "tenant")
 		_, dependencyErr := provider.Acquire(context.Background(), sensitive)
@@ -202,13 +207,17 @@ func TestAzureDependencyTokenReviewResponse(t *testing.T) {
 		if dependencyErr == nil {
 			t.Fatal("expected upstream failure")
 		}
-		dependencyErr = errors.Wrap(dependencyErr, "token refresh failed")
-		klog.Flush()
-		if strings.Count(logs.String(), "guard_azure_dependency_failure") != 1 {
-			t.Fatalf("expected one structured failure event: %s", logs.String())
+		dependencyErr = errors.Wrap(fmt.Errorf("acquisition failed: %w", dependencyErr), "token refresh failed")
+		expectedError := fmt.Sprintf("token refresh failed: acquisition failed: request failed with status code: %d and response: %s", upstreamStatus, body)
+		if dependencyErr.Error() != expectedError {
+			t.Fatal("logging annotation changed the baseline error message")
 		}
-		loggedBytes := logs.Len()
+		klog.Flush()
+		if logs.Len() != 0 {
+			t.Fatal("a token acquisition failure must not log before its caller handles it")
+		}
 		for _, status := range []int{http.StatusUnauthorized, http.StatusOK} {
+			logs.Reset()
 			responseErr := dependencyErr
 			if status == http.StatusOK {
 				responseErr = errutils.WithCode(dependencyErr, http.StatusOK)
@@ -222,16 +231,30 @@ func TestAzureDependencyTokenReviewResponse(t *testing.T) {
 			if err := json.Unmarshal(writer.Body.Bytes(), &review); err != nil {
 				t.Fatal(err)
 			}
-			if review.Status.Authenticated || !strings.Contains(review.Status.Error, "reason=OBO_POLICY_BLOCKED") {
-				t.Errorf("expected safe negative TokenReview: %+v", review.Status)
-			}
-			if strings.Contains(writer.Body.String(), sensitive) {
-				t.Error("TokenReview exposed raw upstream response")
+			if review.Status.Authenticated || review.Status.Error != expectedError {
+				t.Error("logging changed the baseline TokenReview decision or error body")
 			}
 			klog.Flush()
-			if logs.Len() != loggedBytes {
-				t.Errorf("response writer duplicated an already-reported failure: %s", logs.String())
+			if strings.Count(logs.String(), "guard_azure_dependency_failure") != 1 || !strings.HasPrefix(logs.String(), "E") {
+				t.Errorf("expected one structured ERROR at the server boundary: %s", logs.String())
 			}
+			if strings.Contains(logs.String(), sensitive) {
+				t.Error("server diagnostic exposed the legacy response body")
+			}
+		}
+		logs.Reset()
+		authzWriter := httptest.NewRecorder()
+		writeAuthzResponse(authzWriter, &authzv1.SubjectAccessReviewSpec{}, nil, errutils.WithCode(dependencyErr, http.StatusInternalServerError))
+		var authzReview authzv1.SubjectAccessReview
+		if err := json.Unmarshal(authzWriter.Body.Bytes(), &authzReview); err != nil {
+			t.Fatal(err)
+		}
+		if authzWriter.Code != http.StatusInternalServerError || authzReview.Status.Allowed || !authzReview.Status.Denied || authzReview.Status.Reason != expectedError {
+			t.Error("logging changed the baseline SubjectAccessReview response")
+		}
+		klog.Flush()
+		if strings.Count(logs.String(), "guard_azure_dependency_failure") != 1 || strings.Contains(logs.String(), sensitive) {
+			t.Error("expected one safe authz server diagnostic through the existing status wrapper")
 		}
 	}
 	printStackTrace(errors.New("ordinary provider failure"))
