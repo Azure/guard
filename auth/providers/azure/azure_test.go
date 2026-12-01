@@ -656,6 +656,27 @@ func TestReviewFromClaims(t *testing.T) {
 		assert.Equal(t, validUserInfo, resp)
 	})
 
+	t.Run("idtyp claim is propagated to extra", func(t *testing.T) {
+		for _, idtyp := range []string{"app", "user"} {
+			c := claims{"upn": username, "oid": objectID, "idtyp": idtyp}
+			resp, err := c.getUserInfo("upn", "oid")
+			assert.NoError(t, err)
+			assert.Equal(t, map[string]authv1.ExtraValue{"oid": {objectID}, "idtyp": {idtyp}}, resp.Extra)
+		}
+	})
+
+	t.Run("absent or non-string idtyp is omitted from extra", func(t *testing.T) {
+		for _, c := range []claims{
+			{"upn": username, "oid": objectID},
+			{"upn": username, "oid": objectID, "idtyp": ""},
+			{"upn": username, "oid": objectID, "idtyp": 1},
+		} {
+			resp, err := c.getUserInfo("upn", "oid")
+			assert.NoError(t, err)
+			assert.NotContains(t, resp.Extra, "idtyp")
+		}
+	})
+
 	// invalid claim should error
 	t.Run("invalid claim should error", func(t *testing.T) {
 		resp, err := testClaims.getUserInfo("bad_upn", "")
