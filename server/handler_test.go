@@ -263,3 +263,59 @@ func TestAzureDependencyTokenReviewResponse(t *testing.T) {
 		t.Error("unreported provider errors must still be logged")
 	}
 }
+
+func TestDependencyLogsPreserveTSGMatchers(t *testing.T) {
+	const sensitive = "sensitive-upstream-description"
+	state := klog.CaptureState()
+	defer state.Restore()
+	var logs bytes.Buffer
+	klog.SetOutput(io.Discard)
+	klog.SetOutputBySeverity("ERROR", &logs)
+	klog.LogToStderr(false)
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusBadRequest)
+		_, _ = writer.Write([]byte(`{"error_description":"Failed to refresh token ` + sensitive + `"}`))
+	}))
+	defer upstream.Close()
+	_, failure := graph.NewAKSTokenProvider(upstream.URL, "tenant").Acquire(context.Background(), "assertion")
+	if failure == nil {
+		t.Fatal("expected token acquisition failure")
+	}
+	for _, testCase := range []struct {
+		prefix       string
+		legacyPhrase string
+		authzFailure bool
+	}{
+		{"Failed to refresh token", "Failed to refresh token", true},
+		{"Authorization check failed", "Authorization check failed", true},
+		{"failed to refresh token", "failed to refresh token", false},
+		{"error listing group memberships for users", "error listing group memberships", false},
+		{"Authorization check failed: Checkaccess batch failed: context canceled", "Checkaccess batch failed", true},
+		{"Authorization check failed: Checkaccess requests timed out: context deadline exceeded", "context deadline exceeded", true},
+	} {
+		t.Run(testCase.prefix, func(t *testing.T) {
+			logs.Reset()
+			wrapped := errutils.WithCode(errors.Wrap(failure, testCase.prefix), http.StatusInternalServerError)
+			original := wrapped.Error()
+			printStackTrace(wrapped)
+			klog.Flush()
+			message := logs.String()
+			matchesAuthzQuery := strings.Contains(message, "Authorization check failed") || strings.Contains(message, "Failed to refresh token")
+			if matchesAuthzQuery != testCase.authzFailure {
+				t.Errorf("legacy TSG query classified the event incorrectly: %s", message)
+			}
+			if !strings.Contains(message, testCase.legacyPhrase) {
+				t.Errorf("legacy diagnostic match phrase was dropped: %s", message)
+			}
+			if strings.Contains(testCase.prefix, "context canceled") && !strings.Contains(message, "context canceled") {
+				t.Error("the independent cancellation match was dropped")
+			}
+			if !strings.Contains(message, "request failed with status code") || strings.Count(message, "guard_azure_dependency_failure") != 1 || !strings.HasPrefix(message, "E") {
+				t.Errorf("expected one compatible structured ERROR: %s", message)
+			}
+			if strings.Contains(message, sensitive) || wrapped.Error() != original {
+				t.Error("logging leaked an upstream description or changed the returned error")
+			}
+		})
+	}
+}

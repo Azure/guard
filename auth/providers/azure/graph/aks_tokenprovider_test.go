@@ -20,7 +20,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -359,6 +361,67 @@ func TestDependencyTransportCauses(t *testing.T) {
 				t.Error("transport diagnostic exposed a request URL or cause text")
 			}
 		})
+	}
+}
+
+func TestVerboseDependencyDiagnosticDetail(t *testing.T) {
+	const sensitive = "sensitive-host-principal-and-token"
+	for _, testCase := range []struct {
+		name    string
+		cause   error
+		aadCode string
+		detail  string
+	}{
+		{"reset", syscall.ECONNRESET, "", "connection reset by peer"},
+		{"EOF", io.EOF, "", "EOF"},
+		{"truncated", io.ErrUnexpectedEOF, "", "unexpected EOF"},
+		{"untrusted certificate", x509.UnknownAuthorityError{}, "", "x509: certificate signed by unknown authority"},
+		{"hostname", x509.HostnameError{Certificate: &x509.Certificate{DNSNames: []string{sensitive}}, Host: sensitive}, "", "x509: certificate hostname mismatch"},
+		{"unknown", errors.New(sensitive), "", "unclassified transport error; sensitive cause text omitted"},
+		{"expired assertion", errors.New(sensitive), "AADSTS500133", "assertion outside its valid time range"},
+		{"audience", errors.New(sensitive), "AADSTS500131", "assertion audience mismatch"},
+	} {
+		for _, verbosity := range []int{0, 4} {
+			t.Run(fmt.Sprintf("%s/V%d", testCase.name, verbosity), func(t *testing.T) {
+				state := klog.CaptureState()
+				defer state.Restore()
+				flags := flag.NewFlagSet("diagnostic-test", flag.ContinueOnError)
+				klog.InitFlags(flags)
+				if err := flags.Set("v", fmt.Sprint(verbosity)); err != nil {
+					t.Fatal(err)
+				}
+				var errorLogs, infoLogs bytes.Buffer
+				klog.SetOutput(io.Discard)
+				klog.SetOutputBySeverity("ERROR", &errorLogs)
+				klog.SetOutputBySeverity("INFO", &infoLogs)
+				klog.LogToStderr(false)
+				request, err := http.NewRequest(http.MethodPost, "https://example.invalid/"+sensitive, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cause := &url.Error{Op: "Post", URL: request.URL.String(), Err: testCase.cause}
+				failure := dependencyFailure(context.Background(), "obo", "aks_obo", request, nil, cause).(*dependencyError)
+				if testCase.aadCode != "" {
+					failure.transportDetail = ""
+					failure.aadCode = testCase.aadCode
+					failure.responseClass = "client_error"
+				}
+				flattened := fmt.Errorf("failed to refresh token: %s", failure)
+				copied := copyDependencyDiagnostic(failure, flattened).(*dependencyError)
+				copied.LogDiagnostic()
+				klog.Flush()
+				if copied.Error() != flattened.Error() || strings.Count(errorLogs.String(), "guard_azure_dependency_failure") != 1 {
+					t.Error("verbose logging changed the error contract or ERROR event count")
+				}
+				hasDetail := strings.Contains(infoLogs.String(), "Azure dependency diagnostic detail")
+				if hasDetail != (verbosity >= 4) || (hasDetail && !strings.Contains(infoLogs.String(), testCase.detail)) {
+					t.Errorf("incorrect verbose diagnostic: %s", infoLogs.String())
+				}
+				if strings.Contains(errorLogs.String(), sensitive) || strings.Contains(infoLogs.String(), sensitive) {
+					t.Error("diagnostic exposed a URL, hostname, principal, or arbitrary cause text")
+				}
+			})
+		}
 	}
 }
 

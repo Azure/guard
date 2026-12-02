@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	stdjson "encoding/json"
 	"errors"
 	"fmt"
@@ -46,7 +47,7 @@ type dependencyError struct {
 	reason                string
 	responseClass         string
 	transportCause        string
-	correlationID         string
+	transportDetail       string
 	upstreamStatus        int
 	aadCode               string
 	upstreamCode          string
@@ -68,7 +69,6 @@ func (failure *dependencyError) fields() []interface{} {
 		fields = append(fields, "upstreamStatus", failure.upstreamStatus)
 	}
 	for _, field := range []struct{ name, value string }{
-		{"correlationID", failure.correlationID},
 		{"transportCause", failure.transportCause},
 		{"aadCode", failure.aadCode},
 		{"upstreamCode", failure.upstreamCode},
@@ -92,9 +92,110 @@ func (failure *dependencyError) Unwrap() error { return failure.cause }
 
 func (failure *dependencyError) Cause() error { return failure.cause }
 
-func (failure *dependencyError) LogDiagnostic() {
+func (failure *dependencyError) LogDiagnostic(outer ...error) {
+	messageSource := failure.cause
+	if len(outer) > 0 && outer[0] != nil {
+		messageSource = outer[0]
+	}
 	fields := append([]interface{}{"event", "guard_azure_dependency_failure"}, failure.fields()...)
-	klog.FromContext(failure.ctx).Error(nil, "Azure dependency request failed", fields...)
+	log := klog.FromContext(failure.ctx)
+	log.Error(nil, compatibleDiagnosticMessage(messageSource), fields...)
+	log.V(4).Info("Azure dependency diagnostic detail", "stage", failure.stage, "dependency", failure.dependency, "detail", failure.safeDetail())
+}
+
+func (failure *dependencyError) safeDetail() string {
+	if failure.transportDetail != "" {
+		return failure.transportDetail
+	}
+	switch failure.aadCode {
+	case "AADSTS53003":
+		return "token issuance blocked by Conditional Access"
+	case "AADSTS500131":
+		return "assertion audience mismatch"
+	case "AADSTS500133", "AADSTS700024":
+		return "assertion outside its valid time range"
+	case "AADSTS7000113":
+		return "application not authorized for application on-behalf-of calls"
+	case "AADSTS7000215":
+		return "invalid client secret"
+	case "AADSTS7000222":
+		return "client secret expired"
+	}
+	if failure.responseClass == "invalid_response" {
+		return "dependency response decoding failed"
+	}
+	if failure.upstreamCode != "" {
+		return "upstream error code: " + failure.upstreamCode
+	}
+	return "upstream detail omitted; no recognized safe diagnostic"
+}
+
+func safeTransportDetail(cause error) string {
+	switch {
+	case errors.Is(cause, syscall.ECONNRESET):
+		return "connection reset by peer"
+	case errors.Is(cause, io.ErrUnexpectedEOF):
+		return "unexpected EOF"
+	case errors.Is(cause, io.EOF):
+		return "EOF"
+	}
+	var authorityError x509.UnknownAuthorityError
+	if errors.As(cause, &authorityError) {
+		return "x509: certificate signed by unknown authority"
+	}
+	var hostnameError x509.HostnameError
+	if errors.As(cause, &hostnameError) {
+		return "x509: certificate hostname mismatch"
+	}
+	var invalidCertificate x509.CertificateInvalidError
+	if errors.As(cause, &invalidCertificate) {
+		return "x509: certificate invalid"
+	}
+	switch classifyTransportCause(cause) {
+	case "timeout":
+		return "network request timed out"
+	case "canceled":
+		return "context canceled"
+	case "dns":
+		return "DNS resolution failed"
+	case "tls":
+		return "TLS certificate verification failed"
+	case "refused":
+		return "connection refused"
+	}
+	return "unclassified transport error; sensitive cause text omitted"
+}
+
+func compatibleDiagnosticMessage(err error) string {
+	message := err.Error()
+	for _, delimiter := range []string{"response:", "body:"} {
+		message, _, _ = strings.Cut(message, delimiter)
+	}
+	var prefixes []string
+	for _, prefix := range []string{
+		"Authorization check failed",
+		"Failed to refresh token",
+		"failed to refresh token",
+		"Checkaccess batch failed",
+		"CheckAccess v2 batch failed",
+		"Checkaccess requests timed out",
+		"CheckAccess request execution failed",
+		"CheckAccess request failed",
+		"error in preparing check access request",
+		"request failed with status code",
+		"error listing group memberships",
+		"failed to get groups",
+		"context canceled",
+		"context deadline exceeded",
+	} {
+		if strings.Contains(message, prefix) {
+			prefixes = append(prefixes, prefix)
+		}
+	}
+	if len(prefixes) == 0 {
+		return "Azure dependency request failed"
+	}
+	return strings.Join(prefixes, ": ")
 }
 
 func copyDependencyDiagnostic(source, cause error) error {
@@ -107,14 +208,13 @@ func copyDependencyDiagnostic(source, cause error) error {
 	return cause
 }
 
-func dependencyFailure(ctx context.Context, stage, dependency string, request *http.Request, response *http.Response, cause error, body ...[]byte) error {
+func dependencyFailure(ctx context.Context, stage, dependency string, _ *http.Request, response *http.Response, cause error, body ...[]byte) error {
 	failure := &dependencyError{
 		ctx:           ctx,
 		stage:         stage,
 		dependency:    dependency,
 		reason:        "OBO_FAILED",
 		responseClass: "transport_error",
-		correlationID: diagnosticID(request.Header.Get("client-request-id")),
 		cause:         cause,
 	}
 	if stage == "graph" {
@@ -125,6 +225,7 @@ func dependencyFailure(ctx context.Context, stage, dependency string, request *h
 	}
 	if response == nil {
 		failure.transportCause = classifyTransportCause(cause)
+		failure.transportDetail = safeTransportDetail(cause)
 	}
 	if response != nil {
 		failure.upstreamStatus = response.StatusCode
