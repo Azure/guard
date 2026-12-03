@@ -36,8 +36,9 @@ import (
 )
 
 const (
-	diagnosticBodyLimit = 64 * 1024
-	diagnosticCodeLimit = 64
+	diagnosticBodyLimit   = 64 * 1024
+	diagnosticCodeLimit   = 64
+	transportCauseTimeout = "timeout"
 )
 
 type dependencyError struct {
@@ -152,7 +153,7 @@ func safeTransportDetail(cause error) string {
 		return "x509: certificate invalid"
 	}
 	switch classifyTransportCause(cause) {
-	case "timeout":
+	case transportCauseTimeout:
 		return "network request timed out"
 	case "canceled":
 		return "context canceled"
@@ -252,14 +253,14 @@ func dependencyFailure(ctx context.Context, stage, dependency string, _ *http.Re
 
 func classifyTransportCause(cause error) string {
 	if errors.Is(cause, context.DeadlineExceeded) {
-		return "timeout"
+		return transportCauseTimeout
 	}
 	if errors.Is(cause, context.Canceled) {
 		return "canceled"
 	}
 	var networkError net.Error
 	if errors.As(cause, &networkError) && networkError.Timeout() {
-		return "timeout"
+		return transportCauseTimeout
 	}
 	var dnsError *net.DNSError
 	if errors.As(cause, &dnsError) {
