@@ -428,9 +428,15 @@ func (c claims) getUserInfo(usernameClaim, userObjectIDClaim string) (*authv1.Us
 
 	useroid, _ := c.string(userObjectIDClaim)
 
+	extra := map[string]authv1.ExtraValue{azureObjectIDClaim: {useroid}}
+	// Omitted when absent (e.g. v1 user tokens) so consumers can tell "unknown" from "user".
+	if idtyp, err := c.string("idtyp"); err == nil && idtyp != "" {
+		extra["idtyp"] = authv1.ExtraValue{idtyp}
+	}
+
 	return &authv1.UserInfo{
 		Username: username,
-		Extra:    map[string]authv1.ExtraValue{"oid": {useroid}},
+		Extra:    extra,
 	}, nil
 }
 
