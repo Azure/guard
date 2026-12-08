@@ -35,7 +35,6 @@ import (
 	"github.com/golang-jwt/jwt"
 	"github.com/google/uuid"
 	jsoniter "github.com/json-iterator/go"
-	"github.com/moul/http2curl"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -137,7 +136,7 @@ func (u *UserInfo) getGroupIDs(ctx context.Context, principal string, isServiceP
 		} else {
 			getMemberGroupsFailed.Inc()
 		}
-		return nil, errors.Wrapf(err, "error listing group memberships for %s", resource)
+		return nil, dependencyFailure(ctx, "graph", "ms_graph", req, nil, errors.Wrapf(err, "error listing group memberships for %s", resource))
 	}
 	defer func() {
 		_ = resp.Body.Close()
@@ -145,14 +144,15 @@ func (u *UserInfo) getGroupIDs(ctx context.Context, principal string, isServiceP
 
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(resp.Body)
-		return nil, errors.Errorf("request %s failed with status code: %d and response: %s", req.URL.Path, resp.StatusCode, string(data))
+		failure := errors.Errorf("request %s failed with status code: %d and response: %s", req.URL.Path, resp.StatusCode, string(data))
+		return nil, dependencyFailure(ctx, "graph", "ms_graph", req, resp, failure, data)
 	}
 
 	// Decode the group response
 	objects := ObjectList{}
 	err = json.NewDecoder(resp.Body).Decode(&objects)
 	if err != nil {
-		return nil, errors.Wrapf(err, "failed to decode response for request %s", req.URL.Path)
+		return nil, dependencyFailure(ctx, "graph", "ms_graph", req, resp, errors.Wrapf(err, "failed to decode response for request %s", req.URL.Path))
 	}
 	return objects.Value, nil
 }
@@ -180,14 +180,9 @@ func (u *UserInfo) getExpandedGroups(ctx context.Context, ids []string) (*GroupL
 	// Set the auth headers
 	req.Header = u.headers
 
-	if klog.V(10).Enabled() {
-		cmd, _ := http2curl.GetCurlCommand(req)
-		klog.V(10).Infoln(cmd)
-	}
-
 	resp, err := u.client.Do(req.WithContext(ctx))
 	if err != nil {
-		return nil, errors.Wrap(err, "error expanding groups")
+		return nil, dependencyFailure(ctx, "graph", "ms_graph", req, nil, errors.Wrap(err, "error expanding groups"))
 	}
 	defer func() {
 		_ = resp.Body.Close()
@@ -195,14 +190,15 @@ func (u *UserInfo) getExpandedGroups(ctx context.Context, ids []string) (*GroupL
 
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(resp.Body)
-		return nil, errors.Errorf("request %s failed with status code: %d and response: %s", req.URL.Path, resp.StatusCode, string(data))
+		failure := errors.Errorf("request %s failed with status code: %d and response: %s", req.URL.Path, resp.StatusCode, string(data))
+		return nil, dependencyFailure(ctx, "graph", "ms_graph", req, resp, failure, data)
 	}
 
 	// Decode the response
 	groups := &GroupList{}
 	err = json.NewDecoder(resp.Body).Decode(groups)
 	if err != nil {
-		return nil, errors.Wrapf(err, "failed to decode response for request %s", req.URL.Path)
+		return nil, dependencyFailure(ctx, "graph", "ms_graph", req, resp, errors.Wrapf(err, "failed to decode response for request %s", req.URL.Path))
 	}
 	return groups, nil
 }
@@ -364,7 +360,8 @@ func (u *UserInfo) RefreshToken(ctx context.Context, token string) error {
 	if u.isTokenExpired() {
 		resp, err := u.tokenProvider.Acquire(ctx, token)
 		if err != nil {
-			return errors.Errorf("%s: failed to refresh token: %s", u.tokenProvider.Name(), err)
+			failure := errors.Errorf("%s: failed to refresh token: %s", u.tokenProvider.Name(), err)
+			return copyDependencyDiagnostic(err, failure)
 		}
 		klog.Infof("Token received, expires_at %d", resp.ExpiresOn)
 		// Set the authorization headers for future requests

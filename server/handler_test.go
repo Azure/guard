@@ -20,15 +20,20 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"go.kubeguard.dev/guard/auth/providers/azure"
+	"go.kubeguard.dev/guard/auth/providers/azure/graph"
 	"go.kubeguard.dev/guard/auth/providers/github"
 	"go.kubeguard.dev/guard/auth/providers/gitlab"
 	"go.kubeguard.dev/guard/auth/providers/google"
 	"go.kubeguard.dev/guard/auth/providers/ldap"
+	errutils "go.kubeguard.dev/guard/util/error"
 
 	fuzz "github.com/google/gofuzz"
 	"github.com/pkg/errors"
@@ -37,6 +42,8 @@ import (
 	"gomodules.xyz/cert"
 	"gomodules.xyz/cert/certstore"
 	auth "k8s.io/api/authentication/v1"
+	authzv1 "k8s.io/api/authorization/v1"
+	"k8s.io/klog/v2"
 )
 
 func TestServeHTTP(t *testing.T) {
@@ -174,6 +181,140 @@ func TestGetAuthProviderClient(t *testing.T) {
 				if err != nil {
 					assert.EqualError(t, err, test.expectedErr.Error())
 				}
+			}
+		})
+	}
+}
+
+func TestAzureDependencyTokenReviewResponse(t *testing.T) {
+	const sensitive = "sensitive-upstream-body-and-token"
+	logState := klog.CaptureState()
+	defer logState.Restore()
+	var logs bytes.Buffer
+	klog.SetOutput(io.Discard)
+	klog.SetOutputBySeverity("ERROR", &logs)
+	klog.LogToStderr(false)
+	for _, upstreamStatus := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
+		logs.Reset()
+		body := `{"error":"invalid_grant","error_codes":[53003],"error_description":"` + sensitive + `"}`
+		upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			writer.WriteHeader(upstreamStatus)
+			_, _ = writer.Write([]byte(body))
+		}))
+		provider := graph.NewAKSTokenProvider(upstream.URL, "tenant")
+		_, dependencyErr := provider.Acquire(context.Background(), sensitive)
+		upstream.Close()
+		if dependencyErr == nil {
+			t.Fatal("expected upstream failure")
+		}
+		dependencyErr = errors.Wrap(fmt.Errorf("acquisition failed: %w", dependencyErr), "token refresh failed")
+		expectedError := fmt.Sprintf("token refresh failed: acquisition failed: request failed with status code: %d and response: %s", upstreamStatus, body)
+		if dependencyErr.Error() != expectedError {
+			t.Fatal("logging annotation changed the baseline error message")
+		}
+		klog.Flush()
+		if logs.Len() != 0 {
+			t.Fatal("a token acquisition failure must not log before its caller handles it")
+		}
+		for _, status := range []int{http.StatusUnauthorized, http.StatusOK} {
+			logs.Reset()
+			responseErr := dependencyErr
+			if status == http.StatusOK {
+				responseErr = errutils.WithCode(dependencyErr, http.StatusOK)
+			}
+			writer := httptest.NewRecorder()
+			write(writer, nil, responseErr)
+			if writer.Code != status {
+				t.Errorf("expected unchanged webhook status %d, got %d", status, writer.Code)
+			}
+			var review auth.TokenReview
+			if err := json.Unmarshal(writer.Body.Bytes(), &review); err != nil {
+				t.Fatal(err)
+			}
+			if review.Status.Authenticated || review.Status.Error != expectedError {
+				t.Error("logging changed the baseline TokenReview decision or error body")
+			}
+			klog.Flush()
+			if strings.Count(logs.String(), "guard_azure_dependency_failure") != 1 || !strings.HasPrefix(logs.String(), "E") {
+				t.Errorf("expected one structured ERROR at the server boundary: %s", logs.String())
+			}
+			if strings.Contains(logs.String(), sensitive) {
+				t.Error("server diagnostic exposed the legacy response body")
+			}
+		}
+		logs.Reset()
+		authzWriter := httptest.NewRecorder()
+		writeAuthzResponse(authzWriter, &authzv1.SubjectAccessReviewSpec{}, nil, errutils.WithCode(dependencyErr, http.StatusInternalServerError))
+		var authzReview authzv1.SubjectAccessReview
+		if err := json.Unmarshal(authzWriter.Body.Bytes(), &authzReview); err != nil {
+			t.Fatal(err)
+		}
+		if authzWriter.Code != http.StatusInternalServerError || authzReview.Status.Allowed || !authzReview.Status.Denied || authzReview.Status.Reason != expectedError {
+			t.Error("logging changed the baseline SubjectAccessReview response")
+		}
+		klog.Flush()
+		if strings.Count(logs.String(), "guard_azure_dependency_failure") != 1 || strings.Contains(logs.String(), sensitive) {
+			t.Error("expected one safe authz server diagnostic through the existing status wrapper")
+		}
+	}
+	printStackTrace(errors.New("ordinary provider failure"))
+	klog.Flush()
+	if !strings.Contains(logs.String(), "ordinary provider failure") {
+		t.Error("unreported provider errors must still be logged")
+	}
+}
+
+func TestDependencyLogsPreserveTSGMatchers(t *testing.T) {
+	const sensitive = "sensitive-upstream-description"
+	state := klog.CaptureState()
+	defer state.Restore()
+	var logs bytes.Buffer
+	klog.SetOutput(io.Discard)
+	klog.SetOutputBySeverity("ERROR", &logs)
+	klog.LogToStderr(false)
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusBadRequest)
+		_, _ = writer.Write([]byte(`{"error_description":"Failed to refresh token ` + sensitive + `"}`))
+	}))
+	defer upstream.Close()
+	_, failure := graph.NewAKSTokenProvider(upstream.URL, "tenant").Acquire(context.Background(), "assertion")
+	if failure == nil {
+		t.Fatal("expected token acquisition failure")
+	}
+	for _, testCase := range []struct {
+		prefix       string
+		legacyPhrase string
+		authzFailure bool
+	}{
+		{"Failed to refresh token", "Failed to refresh token", true},
+		{"Authorization check failed", "Authorization check failed", true},
+		{"failed to refresh token", "failed to refresh token", false},
+		{"error listing group memberships for users", "error listing group memberships", false},
+		{"Authorization check failed: Checkaccess batch failed: context canceled", "Checkaccess batch failed", true},
+		{"Authorization check failed: Checkaccess requests timed out: context deadline exceeded", "context deadline exceeded", true},
+	} {
+		t.Run(testCase.prefix, func(t *testing.T) {
+			logs.Reset()
+			wrapped := errutils.WithCode(errors.Wrap(failure, testCase.prefix), http.StatusInternalServerError)
+			original := wrapped.Error()
+			printStackTrace(wrapped)
+			klog.Flush()
+			message := logs.String()
+			matchesAuthzQuery := strings.Contains(message, "Authorization check failed") || strings.Contains(message, "Failed to refresh token")
+			if matchesAuthzQuery != testCase.authzFailure {
+				t.Errorf("legacy TSG query classified the event incorrectly: %s", message)
+			}
+			if !strings.Contains(message, testCase.legacyPhrase) {
+				t.Errorf("legacy diagnostic match phrase was dropped: %s", message)
+			}
+			if strings.Contains(testCase.prefix, "context canceled") && !strings.Contains(message, "context canceled") {
+				t.Error("the independent cancellation match was dropped")
+			}
+			if !strings.Contains(message, "request failed with status code") || strings.Count(message, "guard_azure_dependency_failure") != 1 || !strings.HasPrefix(message, "E") {
+				t.Errorf("expected one compatible structured ERROR: %s", message)
+			}
+			if strings.Contains(message, sensitive) || wrapped.Error() != original {
+				t.Error("logging leaked an upstream description or changed the returned error")
 			}
 		})
 	}

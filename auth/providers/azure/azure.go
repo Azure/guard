@@ -249,11 +249,6 @@ func (s Authenticator) Check(ctx context.Context, token string) (*authv1.UserInf
 	ctx = azureutils.WithRetryableHttpClient(ctx, s.HttpClientRetryCount)
 	verifiedToken, err := s.verifier.Verify(ctx, token)
 	if err != nil {
-		if klog.V(7).Enabled() {
-			if claims, err := extractTokenClaims(token); err == nil {
-				klog.V(7).Infof("token claims: %s", claims)
-			}
-		}
 		return nil, errors.Wrap(err, "failed to verify token for azure")
 	}
 

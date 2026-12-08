@@ -127,6 +127,21 @@ type stackTracer interface {
 }
 
 func printStackTrace(err error) {
+	for current := err; current != nil; {
+		if diagnostic, ok := current.(interface{ LogDiagnostic(...error) }); ok {
+			diagnostic.LogDiagnostic(err)
+			return
+		}
+		if wrapped, ok := current.(interface{ Unwrap() error }); ok {
+			current = wrapped.Unwrap()
+			continue
+		}
+		if wrapped, ok := current.(interface{ Cause() error }); ok {
+			current = wrapped.Cause()
+			continue
+		}
+		break
+	}
 	klog.Errorln(err)
 
 	if c, ok := errors.Cause(err).(stackTracer); ok {

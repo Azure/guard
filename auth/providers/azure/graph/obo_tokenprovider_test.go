@@ -21,7 +21,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"k8s.io/klog/v2"
 )
 
 func TestOBOTokenProvider(t *testing.T) {
@@ -131,6 +134,36 @@ func TestOBOTokenProvider(t *testing.T) {
 			t.Errorf("expected token type: %s should be empty", resp.TokenType)
 		}
 	})
+}
+
+func TestOBOTokenProviderDiagnostics(t *testing.T) {
+	const sensitive = "sensitive-client-secret-and-assertion"
+	server := startTestServer(t, func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusBadRequest)
+		_, _ = writer.Write([]byte(`{"error":"invalid_grant","error_codes":[53003],"error_description":"` + sensitive + `"}`))
+	})
+	defer stopTestServer(t, server)
+	logs := captureDiagnosticLogs(t)
+	provider := NewOBOTokenProvider("client", sensitive, server.URL+"/token", "scope")
+	_, err := provider.Acquire(context.Background(), sensitive)
+	if err == nil {
+		t.Fatal("expected acquisition failure")
+	}
+	body := `{"error":"invalid_grant","error_codes":[53003],"error_description":"` + sensitive + `"}`
+	if expected := "request /token failed with status code: 400 and response: " + body; err.Error() != expected {
+		t.Errorf("returned error differs from baseline: %v", err)
+	}
+	message := diagnosticText(t, err)
+	for _, expected := range []string{"dependency=entra_obo", "reason=OBO_POLICY_BLOCKED", "upstreamStatus=400"} {
+		if !strings.Contains(message, expected) {
+			t.Errorf("missing %q in log fields: %s", expected, message)
+		}
+	}
+	err.(*dependencyError).LogDiagnostic()
+	klog.Flush()
+	if strings.Contains(logs.String(), sensitive) {
+		t.Error("OBO log exposed a credential or upstream body")
+	}
 }
 
 func startTestServer(t *testing.T, handler func(rw http.ResponseWriter, req *http.Request)) *httptest.Server {
