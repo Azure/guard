@@ -693,12 +693,18 @@ type cacheKeyBuilder struct {
 	builder []byte
 }
 
-// newCacheKeyBuilder starts a key for user and shape. It writes the shape byte and
-// the user name first so that ordering is identical for every shape.
-func newCacheKeyBuilder(user string, shape cacheKeyShape) *cacheKeyBuilder {
-	c := &cacheKeyBuilder{user: user, builder: make([]byte, 0, 256)}
+// newCacheKeyBuilder starts a key with the shape and the requestor's identity. The
+// user, UID, groups and extra of a SubjectAccessReview are set by its creator, so
+// the key covers the identity CheckAccess decides on, not just the user name.
+func newCacheKeyBuilder(subRevReq *authzv1.SubjectAccessReviewSpec, shape cacheKeyShape) *cacheKeyBuilder {
+	c := &cacheKeyBuilder{user: subRevReq.User, builder: make([]byte, 0, 256)}
 	c.builder = append(c.builder, byte(shape))
-	c.addString(user)
+	c.addString(subRevReq.User)
+	c.addString(subRevReq.UID)
+	c.addStringSlice(subRevReq.Extra["oid"])
+	groups := getValidSecurityGroups(subRevReq.Groups)
+	slices.Sort(groups)
+	c.addStringSlice(slices.Compact(groups))
 	return c
 }
 
@@ -708,6 +714,16 @@ func (c *cacheKeyBuilder) addString(value string) {
 	binary.BigEndian.PutUint32(length[:], uint32(len(value)))
 	c.builder = append(c.builder, length[:]...)
 	c.builder = append(c.builder, value...)
+}
+
+// addStringSlice appends values via addString under one uint32 length prefix.
+func (c *cacheKeyBuilder) addStringSlice(values []string) {
+	offset := len(c.builder)
+	c.builder = append(c.builder, 0, 0, 0, 0)
+	for _, value := range values {
+		c.addString(value)
+	}
+	binary.BigEndian.PutUint32(c.builder[offset:], uint32(len(c.builder)-offset-4))
 }
 
 // build returns the hex-encoded digest of the accumulated fields, suffixed with
@@ -732,12 +748,13 @@ func cachedSubresource(attr *authzv1.ResourceAttributes, allowSubresourceTypeChe
 // encoding is length-prefixed and hashed rather than joined. A resource request keys
 // on namespace, API group, the action derived by getResourceAndAction and the
 // subresource selected by cachedSubresource; a non-resource request keys on the path
-// and the action from getActionName.
+// and the action from getActionName. Every key also covers the subject, written by
+// newCacheKeyBuilder: the user, UID, "oid" extra values and valid security groups.
 func getResultCacheKey(subRevReq *authzv1.SubjectAccessReviewSpec, allowSubresourceTypeCheck bool) string {
 	switch {
 	case subRevReq.ResourceAttributes != nil:
 		attr := subRevReq.ResourceAttributes
-		key := newCacheKeyBuilder(subRevReq.User, cacheKeyShapeResource)
+		key := newCacheKeyBuilder(subRevReq, cacheKeyShapeResource)
 		key.addString(attr.Namespace)
 		key.addString(attr.Group)
 		key.addString(getResourceAndAction(attr.Resource, attr.Subresource, attr.Verb))
@@ -746,13 +763,13 @@ func getResultCacheKey(subRevReq *authzv1.SubjectAccessReviewSpec, allowSubresou
 
 	case subRevReq.NonResourceAttributes != nil:
 		attr := subRevReq.NonResourceAttributes
-		key := newCacheKeyBuilder(subRevReq.User, cacheKeyShapeNonResource)
+		key := newCacheKeyBuilder(subRevReq, cacheKeyShapeNonResource)
 		key.addString(attr.Path)
 		key.addString(getActionName(attr.Verb))
 		return key.build()
 
 	default:
-		return newCacheKeyBuilder(subRevReq.User, cacheKeyShapeNeither).build()
+		return newCacheKeyBuilder(subRevReq, cacheKeyShapeNeither).build()
 	}
 }
 
